@@ -1503,6 +1503,8 @@ CLASS lcl_app IMPLEMENTATION.
 *   1. Pasos, en orden (un paso puede usar el resultado de uno anterior)
 *   Si un paso falla, se anota el error y se sigue con el próximo
     LOOP AT is_params-steps INTO ls_step.
+*     El encabezado va antes: si el paso falla, el error queda debajo
+      lcl_log=>add( |Paso { ls_step-number }: tabla { ls_step-tab }, variante { ls_step-variant }| ).
       TRY.
           ls_done = run_step( is_params = is_params
                               is_step   = ls_step
@@ -1619,7 +1621,7 @@ CLASS lcl_app IMPLEMENTATION.
     rs_done-variant = lcl_se16n=>read_variant( iv_tab  = is_step-tab
                                                iv_name = is_step-variant
                                                iv_user = space ).
-    lcl_log=>add( |Paso { is_step-number }: tabla { rs_done-variant-tab }, variante { rs_done-variant-name } del usuario { rs_done-variant-uname }| ).
+    lcl_log=>add( |  Variante del usuario { rs_done-variant-uname }| ).
 
 *   2. Filtros adicionales (se suman a los criterios de la variante)
     IF is_step-use_date = abap_true.
