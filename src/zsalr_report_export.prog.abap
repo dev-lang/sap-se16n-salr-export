@@ -316,6 +316,11 @@ CLASS lcl_filter DEFINITION.
       RETURNING VALUE(rt_selection) TYPE rsparams_tt
       RAISING   lcx_error.
 
+*   El programa admite los filtros marcados (para validar antes)
+    CLASS-METHODS check_supported
+      IMPORTING is_report TYPE ty_report
+      RAISING   lcx_error.
+
   PRIVATE SECTION.
 *   Campo de deudor y de fecha de modificación de cada programa
     CLASS-METHODS fields_of
@@ -344,6 +349,21 @@ CLASS lcl_filter IMPLEMENTATION.
     ENDCASE.
   ENDMETHOD.
 
+  METHOD check_supported.
+    DATA: lv_key  TYPE rsscr_name,
+          lv_date TYPE rsscr_name.
+
+    fields_of( EXPORTING iv_program    = is_report-program
+               IMPORTING ev_key_field  = lv_key
+                         ev_date_field = lv_date ).
+    IF is_report-use_keys = abap_true AND lv_key IS INITIAL.
+      lcx_error=>raise( |Paso { is_report-number }: { is_report-tcode } no admite el filtro Deudores| ).
+    ENDIF.
+    IF is_report-use_date = abap_true AND lv_date IS INITIAL.
+      lcx_error=>raise( |Paso { is_report-number }: { is_report-tcode } no admite el filtro F. modif.| ).
+    ENDIF.
+  ENDMETHOD.
+
   METHOD by_keys.
     DATA: ls_sel      TYPE rsparams,
           lv_kunnr    TYPE kunnr,
@@ -354,7 +374,7 @@ CLASS lcl_filter IMPLEMENTATION.
                IMPORTING ev_key_field  = lv_key
                          ev_date_field = lv_date ).
     IF lv_key IS INITIAL.
-      lcx_error=>raise( |{ is_report-tcode }: no sé en qué campo va el deudor (ver LCL_FILTER=>FIELDS_OF)| ).
+      lcx_error=>raise( |{ is_report-tcode } no admite el filtro Deudores| ).
     ENDIF.
 
     LOOP AT it_customers INTO lv_kunnr.
@@ -378,7 +398,7 @@ CLASS lcl_filter IMPLEMENTATION.
                IMPORTING ev_key_field  = lv_key
                          ev_date_field = lv_date ).
     IF lv_date IS INITIAL.
-      lcx_error=>raise( |{ is_report-tcode }: no sé en qué campo va la fecha de modificación (ver LCL_FILTER=>FIELDS_OF)| ).
+      lcx_error=>raise( |{ is_report-tcode } no admite el filtro F. modif.| ).
     ENDIF.
 
     LOOP AT it_range INTO ls_range.
@@ -907,6 +927,12 @@ CLASS lcl_app DEFINITION.
       IMPORTING is_params TYPE ty_params
       RAISING   lcx_error.
 
+*   Contenido de cada reporte (transacción, variante, filtros admitidos).
+*   Solo en pantalla: en el job, un reporte mal cargado falla solo él.
+    CLASS-METHODS check_reports
+      IMPORTING is_params TYPE ty_params
+      RAISING   lcx_error.
+
   PRIVATE SECTION.
 *   Una ejecución completa. Un error en un reporte o en un destino no
 *   corta el resto: se devuelve en RT_ERRORS. Solo un error de
@@ -1067,6 +1093,7 @@ CLASS lcl_screen IMPLEMENTATION.
 
     TRY.
         lcl_app=>check_params( get_params( ) ).
+        lcl_app=>check_reports( get_params( ) ).
       CATCH lcx_error INTO lx_error.
         lv_error = lx_error->mv_text.
         MESSAGE lv_error TYPE 'E'.
@@ -1173,8 +1200,6 @@ CLASS lcl_app IMPLEMENTATION.
       lcx_error=>raise( 'Cargá al menos un reporte (transacción)' ).
     ENDIF.
     LOOP AT is_params-reports INTO ls_report.
-      ls_report-program = lcl_report=>program_of( ls_report-tcode ).
-      lcl_report=>check_variant( ls_report ).
       IF ls_report-want_pdf IS INITIAL AND ls_report-want_xlsx IS INITIAL.
         lcx_error=>raise( |Paso { ls_report-number }: marcá PDF, XLSX o ambos| ).
       ENDIF.
@@ -1196,6 +1221,21 @@ CLASS lcl_app IMPLEMENTATION.
     IF is_params-to_mail = abap_true AND is_params-recipients IS INITIAL.
       lcx_error=>raise( 'Indicá al menos un destinatario de mail' ).
     ENDIF.
+  ENDMETHOD.
+
+  METHOD check_reports.
+    DATA: ls_report TYPE ty_report,
+          lx_error  TYPE REF TO lcx_error.
+
+    LOOP AT is_params-reports INTO ls_report.
+      TRY.
+          ls_report-program = lcl_report=>program_of( ls_report-tcode ).
+          lcl_report=>check_variant( ls_report ).
+        CATCH lcx_error INTO lx_error.
+          lcx_error=>raise( |Paso { ls_report-number }: { lx_error->mv_text }| ).
+      ENDTRY.
+      lcl_filter=>check_supported( ls_report ).
+    ENDLOOP.
   ENDMETHOD.
 
   METHOD run.
@@ -1288,8 +1328,11 @@ CLASS lcl_app IMPLEMENTATION.
           lx_error     TYPE REF TO lcx_error.
 
     rs_done-report = is_report.
+*   El encabezado va antes: si el paso falla, el error queda debajo
+    lcl_log=>add( |Paso { is_report-number }: { is_report-tcode }, variante "{ is_report-variant }"| ).
     rs_done-report-program = lcl_report=>program_of( is_report-tcode ).
-    lcl_log=>add( |Paso { is_report-number }: { is_report-tcode } ({ rs_done-report-program }), variante "{ is_report-variant }"| ).
+    lcl_report=>check_variant( rs_done-report ).
+    lcl_log=>add( |  Programa { rs_done-report-program }| ).
 
 *   1. Filtros (se suman a la variante)
     IF is_report-use_keys = abap_true.
@@ -1492,8 +1535,9 @@ AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_var5.
   lcl_screen=>f4_variant( iv_tcode_field = 'P_TC5' iv_var_field = 'P_VAR5' ).
 
 AT SELECTION-SCREEN.
-* Solo al ejecutar (F8, fondo, imprimir), no en cada Enter
-  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN'.
+* Al ejecutar (F8), en fondo (F9), imprimir o guardar la variante;
+* no en cada Enter
+  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN' OR sy-ucomm = 'SPOS'.
     lcl_screen=>validate( ).
   ENDIF.
 

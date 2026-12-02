@@ -687,7 +687,7 @@ CLASS lcl_filter DEFINITION.
       RETURNING VALUE(rt_selection) TYPE ty_selection
       RAISING   lcx_error.
 
-  PRIVATE SECTION.
+*   La tabla tiene el campo (para validar antes de ejecutar)
     CLASS-METHODS check_field
       IMPORTING iv_tab   TYPE tabname
                 iv_field TYPE fieldname
@@ -1193,6 +1193,12 @@ CLASS lcl_app DEFINITION.
       IMPORTING is_params TYPE ty_params
       RAISING   lcx_error.
 
+*   Contenido de cada paso (tabla, variante, campos de los filtros).
+*   Solo en pantalla: en el job, un paso mal cargado falla solo él.
+    CLASS-METHODS check_steps
+      IMPORTING is_params TYPE ty_params
+      RAISING   lcx_error.
+
 *   Una ejecución completa: todos los pasos, en orden, y una entrega.
 *   Un error en un paso o en un destino no corta el resto: se devuelve
 *   en RT_ERRORS. Solo un error de parámetros corta antes de empezar.
@@ -1349,6 +1355,7 @@ CLASS lcl_screen IMPLEMENTATION.
 
     TRY.
         lcl_app=>check_params( get_params( ) ).
+        lcl_app=>check_steps( get_params( ) ).
       CATCH lcx_error INTO lx_error.
         lv_error = lx_error->mv_text.
         MESSAGE lv_error TYPE 'E'.
@@ -1484,6 +1491,40 @@ CLASS lcl_app IMPLEMENTATION.
     IF is_params-want_pdf = abap_true AND is_params-printer IS INITIAL.
       lcx_error=>raise( 'Indicá un dispositivo de salida para generar el PDF' ).
     ENDIF.
+  ENDMETHOD.
+
+  METHOD check_steps.
+    DATA: ls_step  TYPE ty_step,
+          lx_error TYPE REF TO lcx_error.
+
+    LOOP AT is_params-steps INTO ls_step.
+      TRY.
+          lcl_se16n=>check_table( ls_step-tab ).
+        CATCH lcx_error INTO lx_error.
+          lcx_error=>raise( |Paso { ls_step-number }: { lx_error->mv_text }| ).
+      ENDTRY.
+
+      SELECT COUNT(*) FROM se16n_lt
+        WHERE tab = ls_step-tab AND name = ls_step-variant.
+      IF sy-dbcnt = 0.
+        lcx_error=>raise( |Paso { ls_step-number }: no existe la variante SE16N { ls_step-variant } para { ls_step-tab }| ).
+      ENDIF.
+
+      IF ls_step-use_date = abap_true.
+        TRY.
+            lcl_filter=>check_field( iv_tab = ls_step-tab iv_field = lcl_filter=>gc_date_field ).
+          CATCH lcx_error.
+            lcx_error=>raise( |Paso { ls_step-number }: { ls_step-tab } no tiene { lcl_filter=>gc_date_field }; desmarcá "Creado el"| ).
+        ENDTRY.
+      ENDIF.
+      IF ls_step-keys_from > 0.
+        TRY.
+            lcl_filter=>check_field( iv_tab = ls_step-tab iv_field = lcl_filter=>gc_key_field ).
+          CATCH lcx_error.
+            lcx_error=>raise( |Paso { ls_step-number }: { ls_step-tab } no tiene { lcl_filter=>gc_key_field }; no puede usar "Deudores de paso"| ).
+        ENDTRY.
+      ENDIF.
+    ENDLOOP.
   ENDMETHOD.
 
   METHOD run.
@@ -1786,8 +1827,9 @@ AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_var5.
   lcl_screen=>f4_variant( iv_tab_field = 'P_TAB5' iv_var_field = 'P_VAR5' ).
 
 AT SELECTION-SCREEN.
-* Solo al ejecutar (F8, fondo, imprimir), no en cada Enter
-  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN'.
+* Al ejecutar (F8), en fondo (F9), imprimir o guardar la variante;
+* no en cada Enter
+  IF sy-ucomm = 'ONLI' OR sy-ucomm = 'SJOB' OR sy-ucomm = 'PRIN' OR sy-ucomm = 'SPOS'.
     lcl_screen=>validate( ).
   ENDIF.
 
