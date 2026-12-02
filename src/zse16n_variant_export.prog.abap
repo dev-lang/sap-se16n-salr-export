@@ -88,6 +88,8 @@ TYPES: BEGIN OF ty_variant,
 * Resultado de ejecutar SE16N
 TYPES: BEGIN OF ty_result,
          row_count TYPE sytabix,
+         max_rows  TYPE sytabix,        "máximo con el que se ejecutó
+         at_limit  TYPE abap_bool,      "llegó al máximo: puede faltar algo
          data      TYPE REF TO data,    "tabla de datos (E_DREF)
          fieldcat  TYPE lvc_t_fcat,     "catálogo que armó SE16N
        END OF ty_result.
@@ -557,6 +559,12 @@ CLASS lcl_se16n IMPLEMENTATION.
     IF sy-subrc = 1 OR rs_result-row_count = 0.
       CLEAR rs_result.                  "sin registros: nada que exportar
       RETURN.
+    ENDIF.
+
+*   Si trajo tantos registros como el máximo, puede haber más
+    rs_result-max_rows = lv_max_rows.
+    IF lv_max_rows > 0 AND rs_result-row_count >= lv_max_rows.
+      rs_result-at_limit = abap_true.
     ENDIF.
 
     rs_result-fieldcat = read_fieldcat( ).
@@ -1685,6 +1693,9 @@ CLASS lcl_app IMPLEMENTATION.
         lcl_log=>add( |  No se ejecuta: { rs_done-skipped }| ).
         RETURN.
       ENDIF.
+      IF ls_source-result-at_limit = abap_true.
+        lcl_log=>add( |  ATENCIÓN: el paso { is_step-keys_from } llegó a su máximo; los deudores pueden estar incompletos| ).
+      ENDIF.
       lt_filter = lcl_filter=>by_keys( iv_tab     = is_step-tab
                                        is_source  = ls_source-result ).
       APPEND LINES OF lt_filter TO rs_done-variant-selection.
@@ -1696,6 +1707,9 @@ CLASS lcl_app IMPLEMENTATION.
     rs_done-result = lcl_se16n=>execute( is_variant  = rs_done-variant
                                          iv_max_rows = is_params-max_rows ).
     lcl_log=>add( |  Registros: { rs_done-result-row_count }| ).
+    IF rs_done-result-at_limit = abap_true.
+      lcl_log=>add( |  ATENCIÓN: llegó al máximo de { rs_done-result-max_rows } registros; puede estar incompleto| ).
+    ENDIF.
   ENDMETHOD.
 
   METHOD build_files.
@@ -1777,6 +1791,10 @@ CLASS lcl_app IMPLEMENTATION.
         lv_status = |No se ejecutó: { ls_done-skipped }|.
       ELSE.
         lv_status = |{ ls_done-result-row_count }|.
+        IF ls_done-result-at_limit = abap_true.
+          lv_status = |{ lv_status } <span style="color:#c60">(llegó al máximo de | &&
+                      |{ ls_done-result-max_rows }: puede estar incompleto)</span>|.
+        ENDIF.
       ENDIF.
       lv_rows = lv_rows &&
         |<tr><td>{ ls_done-step-number }</td><td>{ ls_done-variant-tab }</td>| &&
