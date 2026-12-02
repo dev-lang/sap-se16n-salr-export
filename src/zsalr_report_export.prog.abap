@@ -60,6 +60,7 @@ TYPES: BEGIN OF ty_params,
          directory  TYPE string,
          to_mail    TYPE abap_bool,
          mail_split TYPE abap_bool,
+         simulate   TYPE abap_bool,       "no graba ni envía: solo el log
          sender     TYPE ad_smtpadr,
          recipients TYPE ty_addresses,
        END OF ty_params.
@@ -233,6 +234,15 @@ SELECT-OPTIONS s_mail FOR gv_mail NO INTERVALS LOWER CASE VISIBLE LENGTH 40.
 SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN COMMENT /1(79) c_hmail.
 SELECTION-SCREEN END OF BLOCK b4.
+
+* Prueba
+SELECTION-SCREEN BEGIN OF BLOCK b5 WITH FRAME TITLE t_b05.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS p_test AS CHECKBOX.
+SELECTION-SCREEN COMMENT 3(70) c_ltest FOR FIELD p_test.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN COMMENT /1(79) c_htest.
+SELECTION-SCREEN END OF BLOCK b5.
 
 *----------------------------------------------------------------------*
 * LCX_ERROR: único error del programa. Corta la ejecución con un texto.
@@ -748,6 +758,9 @@ ENDCLASS.
 *----------------------------------------------------------------------*
 CLASS lcl_output DEFINITION.
   PUBLIC SECTION.
+*   Simulación: los destinos solo escriben en el log qué harían
+    CLASS-DATA gv_simulate TYPE abap_bool.
+
 *   Directorio del servidor de aplicación (AL11)
     CLASS-METHODS save_to_server
       IMPORTING iv_directory TYPE string
@@ -793,6 +806,10 @@ CLASS lcl_output IMPLEMENTATION.
 
     LOOP AT it_files INTO ls_file.
       CONCATENATE lv_dir ls_file-name INTO lv_path.
+      IF gv_simulate = abap_true.
+        lcl_log=>add( |Simulación: se grabaría { lv_path }| ).
+        CONTINUE.
+      ENDIF.
       write_file( iv_path    = lv_path
                   iv_content = ls_file-content ).
       lcl_log=>add( |Archivo grabado: { lv_path }| ).
@@ -836,6 +853,11 @@ CLASS lcl_output IMPLEMENTATION.
           lv_title     TYPE so_obj_des,
           lv_error     TYPE string,
           lv_sent      TYPE os_boolean.
+
+    IF gv_simulate = abap_true.
+      lcl_log=>add( |Simulación: no se envía el mail "{ iv_subject }" a { lines( it_recipients ) } destinatario(s) con { lines( it_files ) } adjunto(s)| ).
+      RETURN.
+    ENDIF.
 
     TRY.
         lo_request = cl_bcs=>create_persistent( ).
@@ -979,6 +1001,7 @@ CLASS lcl_screen IMPLEMENTATION.
     t_b02 = 'PDF'.
     t_b03 = 'Guardar en el servidor'.
     t_b04 = 'Enviar por mail'.
+    t_b05 = 'Prueba'.
 
     c_hnum = 'Paso'.
     c_htc  = 'Transacción'.
@@ -1012,6 +1035,9 @@ CLASS lcl_screen IMPLEMENTATION.
     c_lsend  = 'Remitente (vacío = usuario)'.
     c_lrcpt  = 'Destinatarios'.
     c_hmail  = 'Los reportes sin datos no generan archivos ni mail.'.
+
+    c_ltest = 'Simulación: ejecuta todo pero no graba en el servidor ni envía mail'.
+    c_htest = 'Para probar sin efectos: el log muestra qué archivos y mails saldrían.'.
   ENDMETHOD.
 
   METHOD default_directory.
@@ -1130,6 +1156,7 @@ CLASS lcl_screen IMPLEMENTATION.
     rs_params-directory  = p_dir.
     rs_params-to_mail    = p_mail.
     rs_params-mail_split = p_split.
+    rs_params-simulate   = p_test.
     rs_params-sender     = p_send.
 
     LOOP AT s_mail[] INTO ls_mail WHERE sign = 'I' AND low IS NOT INITIAL.
@@ -1250,6 +1277,9 @@ CLASS lcl_app IMPLEMENTATION.
 
 *   Se valida también acá: en fondo no pasa por los chequeos de pantalla
     check_params( is_params ).
+    IF is_params-simulate = abap_true.
+      lcl_log=>add( 'SIMULACIÓN: no se graba en el servidor ni se envía mail' ).
+    ENDIF.
 
 *   Deudores creados en el rango: solo si algún reporte los usa
     READ TABLE is_params-reports TRANSPORTING NO FIELDS
@@ -1286,6 +1316,9 @@ CLASS lcl_app IMPLEMENTATION.
       lcl_log=>add( 'Ningún reporte devolvió datos: no hay nada para entregar' ).
       RETURN.
     ENDIF.
+
+*   En simulación los destinos solo escriben en el log
+    lcl_output=>gv_simulate = is_params-simulate.
 
 *   2. Destinos: se entrega lo que haya. Cada destino por separado, así
 *   un problema al grabar no impide el mail (y al revés). Con errores y
