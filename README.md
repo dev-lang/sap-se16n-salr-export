@@ -26,6 +26,20 @@ Ejecuta reportes estándar por transacción (resuelve el programa desde TSTC/TST
 - Filtros: deudores creados en el rango (KNA1-ERDAT) y fecha de modificación.
 - Ejemplo: S_ALR_87012179 (lista de deudores), S_ALR_87012215 (modif. gestión de créditos), S_ALR_87012182 (modif. de deudores).
 
+### Pantallas
+
+ZSE16N_VARIANT_EXPORT con la variante de job (KNA1 → KNAT → KNB1):
+
+![ZSE16N_VARIANT_EXPORT](docs/zse16n_variant_export.png)
+
+ZSALR_REPORT_EXPORT con los tres reportes S_ALR:
+
+![ZSALR_REPORT_EXPORT](docs/zsalr_report_export.png)
+
+Log del job de ZSALR_REPORT_EXPORT (SM37):
+
+![Log del job](docs/job_log_zsalr.png)
+
 ## Salida (ambos)
 - Directorio del servidor (AL11). Por defecto propone `DIR_TRANS/tmp`.
 - Mail vía `CL_BCS` / SAPconnect: uno solo con todos los adjuntos o uno por paso/reporte.
