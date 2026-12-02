@@ -76,6 +76,7 @@ TYPES ty_files TYPE STANDARD TABLE OF ty_file WITH DEFAULT KEY.
 TYPES: BEGIN OF ty_report_done,
          report  TYPE ty_report,
          status  TYPE string,           "texto para el mail
+         error   TYPE string,           "error del reporte (los demás siguen)
          files   TYPE ty_files,
        END OF ty_report_done.
 TYPES ty_reports_done TYPE STANDARD TABLE OF ty_report_done WITH DEFAULT KEY.
@@ -907,10 +908,16 @@ CLASS lcl_app DEFINITION.
       RAISING   lcx_error.
 
   PRIVATE SECTION.
+*   Una ejecución completa. Un error en un reporte o en un destino no
+*   corta el resto: se devuelve en RT_ERRORS. Solo un error de
+*   parámetros corta antes de empezar.
     CLASS-METHODS run
-      IMPORTING is_params TYPE ty_params
+      IMPORTING is_params        TYPE ty_params
+      RETURNING VALUE(rt_errors) TYPE string_table
       RAISING   lcx_error.
 
+*   Un reporte. Si un formato falla se anota en RS_DONE-ERROR y se sigue
+*   con el otro; un error antes de los archivos sale como excepción.
     CLASS-METHODS run_report
       IMPORTING is_params      TYPE ty_params
                 is_report      TYPE ty_report
@@ -1125,18 +1132,30 @@ ENDCLASS.
 CLASS lcl_app IMPLEMENTATION.
   METHOD main.
     DATA: ls_params TYPE ty_params,
+          lt_errors TYPE string_table,
           lx_error  TYPE REF TO lcx_error,
+          lv_count  TYPE i,
           lv_error  TYPE string.
 
     ls_params = lcl_screen=>get_params( ).
     TRY.
-        run( ls_params ).
+        lt_errors = run( ls_params ).
       CATCH lcx_error INTO lx_error.
-        lv_error = lx_error->mv_text.
-        lcl_log=>add( |ERROR: { lv_error }| ).
+        APPEND lx_error->mv_text TO lt_errors.
+        lcl_log=>add( |ERROR: { lx_error->mv_text }| ).
     ENDTRY.
 
     lcl_log=>show( ).
+
+*   Lo que se pudo entregar ya se entregó; con algún error el job
+*   termina igual como Cancelado para que se note en SM37
+    lv_count = lines( lt_errors ).
+    IF lv_count = 1.
+      READ TABLE lt_errors INTO lv_error INDEX 1.
+    ELSEIF lv_count > 1.
+      READ TABLE lt_errors INTO lv_error INDEX 1.
+      lv_error = |{ lv_count } errores. Primero: { lv_error }|.
+    ENDIF.
 
     IF lv_error IS NOT INITIAL.
       IF sy-batch = abap_true.
@@ -1185,7 +1204,9 @@ CLASS lcl_app IMPLEMENTATION.
           lt_done      TYPE ty_reports_done,
           lt_files     TYPE ty_files,
           lt_customers TYPE ty_customers,
-          lv_count     TYPE i.
+          lv_count     TYPE i,
+          lv_msg       TYPE string,
+          lx_error     TYPE REF TO lcx_error.
 
 *   Se valida también acá: en fondo no pasa por los chequeos de pantalla
     check_params( is_params ).
@@ -1200,33 +1221,60 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
 *   1. Reportes, en orden
+*   Si un reporte falla, se anota el error y se sigue con el próximo
     LOOP AT is_params-reports INTO ls_report.
-      ls_done = run_report( is_params    = is_params
-                            is_report    = ls_report
-                            it_customers = lt_customers ).
+      TRY.
+          ls_done = run_report( is_params    = is_params
+                                is_report    = ls_report
+                                it_customers = lt_customers ).
+        CATCH lcx_error INTO lx_error.
+          CLEAR ls_done.
+          ls_done-report = ls_report.
+          ls_done-error  = lx_error->mv_text.
+          lcl_log=>add( |  ERROR: { ls_done-error }| ).
+      ENDTRY.
+      IF ls_done-error IS NOT INITIAL.
+        ls_done-status = |ERROR: { ls_done-error }|.
+        lv_msg = |Paso { ls_report-number } ({ ls_report-tcode }): { ls_done-error }|.
+        APPEND lv_msg TO rt_errors.
+      ENDIF.
       APPEND LINES OF ls_done-files TO lt_files.
       APPEND ls_done TO lt_done.
     ENDLOOP.
 
-    IF lt_files IS INITIAL.
+    IF lt_files IS INITIAL AND rt_errors IS INITIAL.
       lcl_log=>add( 'Ningún reporte devolvió datos: no hay nada para entregar' ).
       RETURN.
     ENDIF.
 
-*   2. Destinos
-    IF is_params-to_server = abap_true.
-      lcl_output=>save_to_server( iv_directory = is_params-directory
-                                  it_files     = lt_files ).
+*   2. Destinos: se entrega lo que haya. Cada destino por separado, así
+*   un problema al grabar no impide el mail (y al revés). Con errores y
+*   sin archivos igual sale el mail, para avisar.
+    IF is_params-to_server = abap_true AND lt_files IS NOT INITIAL.
+      TRY.
+          lcl_output=>save_to_server( iv_directory = is_params-directory
+                                      it_files     = lt_files ).
+        CATCH lcx_error INTO lx_error.
+          lcl_log=>add( |ERROR al grabar en el servidor: { lx_error->mv_text }| ).
+          lv_msg = |Servidor: { lx_error->mv_text }|.
+          APPEND lv_msg TO rt_errors.
+      ENDTRY.
     ENDIF.
     IF is_params-to_mail = abap_true.
-      IF is_params-mail_split = abap_true.
-        send_mail_per_report( is_params = is_params
-                              it_done   = lt_done ).
-      ELSE.
-        send_mail_all( is_params = is_params
-                       it_done   = lt_done
-                       it_files  = lt_files ).
-      ENDIF.
+      TRY.
+          IF is_params-mail_split = abap_true.
+            send_mail_per_report( is_params = is_params
+                                  it_done   = lt_done ).
+          ELSE.
+            send_mail_all( is_params = is_params
+                           it_done   = lt_done
+                           it_files  = lt_files ).
+          ENDIF.
+        CATCH lcx_error INTO lx_error.
+          lcl_log=>add( |ERROR al enviar el mail: { lx_error->mv_text }| ).
+          lv_msg = |Mail: { lx_error->mv_text }|.
+          APPEND lv_msg TO rt_errors.
+      ENDTRY.
     ENDIF.
   ENDMETHOD.
 
@@ -1236,7 +1284,8 @@ CLASS lcl_app IMPLEMENTATION.
           ls_file      TYPE ty_file,
           lv_base      TYPE string,
           lv_rows      TYPE i,
-          lv_count     TYPE i.
+          lv_count     TYPE i,
+          lx_error     TYPE REF TO lcx_error.
 
     rs_done-report = is_report.
     rs_done-report-program = lcl_report=>program_of( is_report-tcode ).
@@ -1267,31 +1316,46 @@ CLASS lcl_app IMPLEMENTATION.
     lv_base = file_base_name( rs_done-report ).
 
     IF is_report-want_pdf = abap_true.
-      CLEAR ls_file.
-      ls_file-name     = |{ lv_base }.pdf|.
-      ls_file-bcs_type = 'PDF'.
-      ls_file-content  = lcl_report=>pdf( is_report    = rs_done-report
-                                          it_selection = lt_selection
-                                          iv_printer   = is_params-printer ).
-      IF ls_file-content IS NOT INITIAL.
-        APPEND ls_file TO rs_done-files.
-      ENDIF.
+      TRY.
+          CLEAR ls_file.
+          ls_file-name     = |{ lv_base }.pdf|.
+          ls_file-bcs_type = 'PDF'.
+          ls_file-content  = lcl_report=>pdf( is_report    = rs_done-report
+                                              it_selection = lt_selection
+                                              iv_printer   = is_params-printer ).
+          IF ls_file-content IS NOT INITIAL.
+            APPEND ls_file TO rs_done-files.
+          ENDIF.
+        CATCH lcx_error INTO lx_error.
+          rs_done-error = |PDF: { lx_error->mv_text }|.
+          lcl_log=>add( |  ERROR: { rs_done-error }| ).
+      ENDTRY.
     ENDIF.
 
     IF is_report-want_xlsx = abap_true.
-      CLEAR ls_file.
-      ls_file-name     = |{ lv_base }.xlsx|.
-      ls_file-bcs_type = 'BIN'.
-      lcl_report=>xlsx( EXPORTING is_report    = rs_done-report
-                                  it_selection = lt_selection
-                        IMPORTING ev_content   = ls_file-content
-                                  ev_rows      = lv_rows ).
-      IF ls_file-content IS NOT INITIAL.
-        APPEND ls_file TO rs_done-files.
-      ENDIF.
+      TRY.
+          CLEAR ls_file.
+          ls_file-name     = |{ lv_base }.xlsx|.
+          ls_file-bcs_type = 'BIN'.
+          lcl_report=>xlsx( EXPORTING is_report    = rs_done-report
+                                      it_selection = lt_selection
+                            IMPORTING ev_content   = ls_file-content
+                                      ev_rows      = lv_rows ).
+          IF ls_file-content IS NOT INITIAL.
+            APPEND ls_file TO rs_done-files.
+          ENDIF.
+        CATCH lcx_error INTO lx_error.
+          IF rs_done-error IS NOT INITIAL.
+            rs_done-error = |{ rs_done-error }; |.
+          ENDIF.
+          rs_done-error = |{ rs_done-error }XLSX: { lx_error->mv_text }|.
+          lcl_log=>add( |  ERROR: XLSX: { lx_error->mv_text }| ).
+      ENDTRY.
     ENDIF.
 
-    IF rs_done-files IS INITIAL.
+    IF rs_done-error IS NOT INITIAL.
+      RETURN.                           "el estado lo pone RUN
+    ELSEIF rs_done-files IS INITIAL.
       rs_done-status = 'Sin datos'.
       lcl_log=>add( '  Sin datos' ).
     ELSEIF is_report-want_xlsx = abap_true.
@@ -1321,6 +1385,10 @@ CLASS lcl_app IMPLEMENTATION.
     DATA lv_subject TYPE so_obj_des.
 
     lv_subject = |Reportes S_ALR { sy-sysid }/{ sy-mandt } - { sy-datum DATE = USER }|.
+    LOOP AT it_done TRANSPORTING NO FIELDS WHERE error IS NOT INITIAL.
+      lv_subject = |[ERROR] { lv_subject }|.
+      EXIT.
+    ENDLOOP.
     lcl_output=>send_mail( iv_subject    = lv_subject
                            iv_body_html  = mail_body( is_params = is_params
                                                       it_done   = it_done )
@@ -1330,15 +1398,19 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD send_mail_per_report.
-*   Un mail por cada reporte que generó archivos, con solo sus adjuntos
+*   Un mail por cada reporte que generó archivos, con solo sus adjuntos.
+*   Un reporte con error manda su mail (con lo que haya), para avisar.
     DATA: ls_done    TYPE ty_report_done,
           lt_one     TYPE ty_reports_done,
           lv_subject TYPE so_obj_des.
 
-    LOOP AT it_done INTO ls_done WHERE files IS NOT INITIAL.
+    LOOP AT it_done INTO ls_done WHERE files IS NOT INITIAL OR error IS NOT INITIAL.
       CLEAR lt_one.
       APPEND ls_done TO lt_one.
       lv_subject = |Reporte { ls_done-report-tcode } - { sy-datum DATE = USER }|.
+      IF ls_done-error IS NOT INITIAL.
+        lv_subject = |[ERROR] { lv_subject }|.
+      ENDIF.
       lcl_output=>send_mail( iv_subject    = lv_subject
                              iv_body_html  = mail_body( is_params = is_params
                                                         it_done   = lt_one )
@@ -1349,10 +1421,13 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD mail_body.
-    DATA: ls_done  TYPE ty_report_done,
-          ls_range LIKE LINE OF is_params-date_range,
-          lv_rows  TYPE string,
-          lv_dates TYPE string.
+    DATA: ls_done   TYPE ty_report_done,
+          ls_range  LIKE LINE OF is_params-date_range,
+          lv_rows   TYPE string,
+          lv_status TYPE string,
+          lv_errors TYPE i,
+          lv_note   TYPE string,
+          lv_dates  TYPE string.
 
     READ TABLE is_params-date_range INTO ls_range INDEX 1.
     IF sy-subrc = 0.
@@ -1363,13 +1438,24 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
     LOOP AT it_done INTO ls_done.
+      lv_status = ls_done-status.
+      IF ls_done-error IS NOT INITIAL.
+        lv_status = |<span style="color:#c00">{ ls_done-status }</span>|.
+        lv_errors = lv_errors + 1.
+      ENDIF.
       lv_rows = lv_rows &&
         |<tr><td>{ ls_done-report-number }</td><td>{ ls_done-report-tcode }</td>| &&
-        |<td>{ ls_done-report-variant }</td><td>{ ls_done-status }</td></tr>|.
+        |<td>{ ls_done-report-variant }</td><td>{ lv_status }</td></tr>|.
     ENDLOOP.
+
+    IF lv_errors > 0.
+      lv_note = |<p style="color:#c00"><b>Atención: { lv_errors } reporte(s) terminaron con error.| &&
+                | Se adjunta lo que se pudo generar.</b></p>|.
+    ENDIF.
 
     rv_html =
       |<html><body style="font-family:Arial,sans-serif;font-size:13px">| &&
+      lv_note &&
       |<p>Se adjuntan los reportes.</p>| &&
       |<p>Sistema { sy-sysid } / mandante { sy-mandt }<br>| &&
       |Rango: { lv_dates }<br>| &&

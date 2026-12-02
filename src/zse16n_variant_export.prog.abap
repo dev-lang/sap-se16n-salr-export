@@ -106,6 +106,7 @@ TYPES: BEGIN OF ty_step_done,
          variant TYPE ty_variant,
          result  TYPE ty_result,
          skipped TYPE string,             "motivo si no se ejecutó
+         error   TYPE string,             "error del paso (los demás siguen)
          files   TYPE ty_files,           "archivos generados del paso
        END OF ty_step_done.
 TYPES ty_steps_done TYPE STANDARD TABLE OF ty_step_done WITH DEFAULT KEY.
@@ -1192,9 +1193,12 @@ CLASS lcl_app DEFINITION.
       IMPORTING is_params TYPE ty_params
       RAISING   lcx_error.
 
-*   Una ejecución completa: todos los pasos, en orden, y una entrega
+*   Una ejecución completa: todos los pasos, en orden, y una entrega.
+*   Un error en un paso o en un destino no corta el resto: se devuelve
+*   en RT_ERRORS. Solo un error de parámetros corta antes de empezar.
     CLASS-METHODS run
-      IMPORTING is_params TYPE ty_params
+      IMPORTING is_params        TYPE ty_params
+      RETURNING VALUE(rt_errors) TYPE string_table
       RAISING   lcx_error.
 
   PRIVATE SECTION.
@@ -1206,11 +1210,11 @@ CLASS lcl_app DEFINITION.
       RETURNING VALUE(rs_done) TYPE ty_step_done
       RAISING   lcx_error.
 
+*   Archivos del paso. Si un formato falla, se anota en CS_DONE-ERROR y
+*   se sigue con el otro (no se pierde lo ya generado).
     CLASS-METHODS build_files
-      IMPORTING is_params       TYPE ty_params
-                is_done         TYPE ty_step_done
-      RETURNING VALUE(rt_files) TYPE ty_files
-      RAISING   lcx_error.
+      IMPORTING is_params TYPE ty_params
+      CHANGING  cs_done   TYPE ty_step_done.
 
     CLASS-METHODS file_base_name
       IMPORTING is_done        TYPE ty_step_done
@@ -1406,18 +1410,30 @@ ENDCLASS.
 CLASS lcl_app IMPLEMENTATION.
   METHOD main.
     DATA: ls_params TYPE ty_params,
+          lt_errors TYPE string_table,
           lx_error  TYPE REF TO lcx_error,
+          lv_count  TYPE i,
           lv_error  TYPE string.
 
     ls_params = lcl_screen=>get_params( ).
     TRY.
-        run( ls_params ).
+        lt_errors = run( ls_params ).
       CATCH lcx_error INTO lx_error.
-        lv_error = lx_error->mv_text.
-        lcl_log=>add( |ERROR: { lv_error }| ).
+        APPEND lx_error->mv_text TO lt_errors.
+        lcl_log=>add( |ERROR: { lx_error->mv_text }| ).
     ENDTRY.
 
     lcl_log=>show( ).
+
+*   Lo que se pudo entregar ya se entregó; con algún error el job
+*   termina igual como Cancelado para que se note en SM37
+    lv_count = lines( lt_errors ).
+    IF lv_count = 1.
+      READ TABLE lt_errors INTO lv_error INDEX 1.
+    ELSEIF lv_count > 1.
+      READ TABLE lt_errors INTO lv_error INDEX 1.
+      lv_error = |{ lv_count } errores. Primero: { lv_error }|.
+    ENDIF.
 
     IF lv_error IS NOT INITIAL.
       IF sy-batch = abap_true.
@@ -1474,7 +1490,9 @@ CLASS lcl_app IMPLEMENTATION.
     DATA: ls_step       TYPE ty_step,
           ls_done       TYPE ty_step_done,
           lt_done       TYPE ty_steps_done,
-          lt_files      TYPE ty_files.
+          lt_files      TYPE ty_files,
+          lv_msg        TYPE string,
+          lx_error      TYPE REF TO lcx_error.
 
 *   Se valida también acá: en fondo no pasa por los chequeos de pantalla
     check_params( is_params ).
@@ -1483,37 +1501,65 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
 *   1. Pasos, en orden (un paso puede usar el resultado de uno anterior)
+*   Si un paso falla, se anota el error y se sigue con el próximo
     LOOP AT is_params-steps INTO ls_step.
-      ls_done = run_step( is_params = is_params
-                          is_step   = ls_step
-                          it_done   = lt_done ).
-      IF ls_done-result-row_count > 0.
-        ls_done-files = build_files( is_params = is_params
-                                     is_done   = ls_done ).
-        APPEND LINES OF ls_done-files TO lt_files.
+      TRY.
+          ls_done = run_step( is_params = is_params
+                              is_step   = ls_step
+                              it_done   = lt_done ).
+        CATCH lcx_error INTO lx_error.
+          CLEAR ls_done.
+          ls_done-step         = ls_step.
+          ls_done-variant-tab  = ls_step-tab.
+          ls_done-variant-name = ls_step-variant.
+          ls_done-error        = lx_error->mv_text.
+          lcl_log=>add( |  ERROR: { ls_done-error }| ).
+      ENDTRY.
+      IF ls_done-error IS INITIAL AND ls_done-result-row_count > 0.
+        build_files( EXPORTING is_params = is_params
+                     CHANGING  cs_done   = ls_done ).
       ENDIF.
+      IF ls_done-error IS NOT INITIAL.
+        lv_msg = |Paso { ls_step-number } ({ ls_step-tab }): { ls_done-error }|.
+        APPEND lv_msg TO rt_errors.
+      ENDIF.
+      APPEND LINES OF ls_done-files TO lt_files.
       APPEND ls_done TO lt_done.
     ENDLOOP.
 
-    IF lt_files IS INITIAL.
+    IF lt_files IS INITIAL AND rt_errors IS INITIAL.
       lcl_log=>add( 'Ningún paso devolvió registros: no hay nada para entregar' ).
       RETURN.
     ENDIF.
 
-*   2. Destinos
-    IF is_params-to_server = abap_true.
-      lcl_output=>save_to_server( iv_directory = is_params-directory
-                                  it_files     = lt_files ).
+*   2. Destinos: se entrega lo que haya. Cada destino por separado, así
+*   un problema al grabar no impide el mail (y al revés). Con errores y
+*   sin archivos igual sale el mail, para avisar.
+    IF is_params-to_server = abap_true AND lt_files IS NOT INITIAL.
+      TRY.
+          lcl_output=>save_to_server( iv_directory = is_params-directory
+                                      it_files     = lt_files ).
+        CATCH lcx_error INTO lx_error.
+          lcl_log=>add( |ERROR al grabar en el servidor: { lx_error->mv_text }| ).
+          lv_msg = |Servidor: { lx_error->mv_text }|.
+          APPEND lv_msg TO rt_errors.
+      ENDTRY.
     ENDIF.
     IF is_params-to_mail = abap_true.
-      IF is_params-mail_split = abap_true.
-        send_mail_per_step( is_params = is_params
-                            it_done   = lt_done ).
-      ELSE.
-        send_mail_all( is_params = is_params
-                       it_done   = lt_done
-                       it_files  = lt_files ).
-      ENDIF.
+      TRY.
+          IF is_params-mail_split = abap_true.
+            send_mail_per_step( is_params = is_params
+                                it_done   = lt_done ).
+          ELSE.
+            send_mail_all( is_params = is_params
+                           it_done   = lt_done
+                           it_files  = lt_files ).
+          ENDIF.
+        CATCH lcx_error INTO lx_error.
+          lcl_log=>add( |ERROR al enviar el mail: { lx_error->mv_text }| ).
+          lv_msg = |Mail: { lx_error->mv_text }|.
+          APPEND lv_msg TO rt_errors.
+      ENDTRY.
     ENDIF.
   ENDMETHOD.
 
@@ -1522,6 +1568,10 @@ CLASS lcl_app IMPLEMENTATION.
     DATA lv_subject TYPE so_obj_des.
 
     lv_subject = |Reportes SE16N { sy-sysid }/{ sy-mandt } - { sy-datum DATE = USER }|.
+    LOOP AT it_done TRANSPORTING NO FIELDS WHERE error IS NOT INITIAL.
+      lv_subject = |[ERROR] { lv_subject }|.
+      EXIT.
+    ENDLOOP.
     lcl_output=>send_mail( iv_subject    = lv_subject
                            iv_body_html  = mail_body( is_params = is_params
                                                       it_done   = it_done )
@@ -1532,18 +1582,22 @@ CLASS lcl_app IMPLEMENTATION.
 
   METHOD send_mail_per_step.
 *   Un mail por cada paso que generó archivos, con solo sus adjuntos.
+*   Un paso con error manda su mail sin adjuntos, para avisar.
 *   Los pasos sin registros no mandan mail.
     DATA: ls_done    TYPE ty_step_done,
           lt_one     TYPE ty_steps_done,
           lv_variant TYPE string,
           lv_subject TYPE so_obj_des.
 
-    LOOP AT it_done INTO ls_done WHERE files IS NOT INITIAL.
+    LOOP AT it_done INTO ls_done WHERE files IS NOT INITIAL OR error IS NOT INITIAL.
       CLEAR lt_one.
       APPEND ls_done TO lt_one.
       lv_variant = ls_done-variant-name.
       CONDENSE lv_variant.
       lv_subject = |Reporte { ls_done-variant-tab } - { lv_variant } - { sy-datum DATE = USER }|.
+      IF ls_done-error IS NOT INITIAL.
+        lv_subject = |[ERROR] { lv_subject }|.
+      ENDIF.
       lcl_output=>send_mail( iv_subject    = lv_subject
                              iv_body_html  = mail_body( is_params = is_params
                                                         it_done   = lt_one )
@@ -1577,6 +1631,11 @@ CLASS lcl_app IMPLEMENTATION.
 
     IF is_step-keys_from > 0.
       READ TABLE it_done INTO ls_source WITH KEY step-number = is_step-keys_from.
+      IF ls_source-error IS NOT INITIAL.
+        rs_done-skipped = |el paso { is_step-keys_from } terminó con error|.
+        lcl_log=>add( |  No se ejecuta: { rs_done-skipped }| ).
+        RETURN.
+      ENDIF.
       IF ls_source-result-row_count = 0.
 *       Sin deudores de origen no se ejecuta: sin filtro traería todo
         rs_done-skipped = |el paso { is_step-keys_from } no devolvió deudores|.
@@ -1598,30 +1657,44 @@ CLASS lcl_app IMPLEMENTATION.
 
   METHOD build_files.
 *   Un bloque por formato. Cada uno agrega un archivo a la lista.
-    DATA: ls_file TYPE ty_file,
-          lv_base TYPE string.
+    DATA: ls_file  TYPE ty_file,
+          lv_base  TYPE string,
+          lx_error TYPE REF TO lcx_error.
 
-    lv_base = file_base_name( is_done ).
+    lv_base = file_base_name( cs_done ).
 
     IF is_params-want_xlsx = abap_true.
-      CLEAR ls_file.
-      ls_file-name     = |{ lv_base }.xlsx|.
-      ls_file-bcs_type = 'BIN'.
-      ls_file-content  = lcl_format=>xlsx( is_done-result ).
-      APPEND ls_file TO rt_files.
-      lcl_log=>add( '  XLSX generado' ).
+      TRY.
+          CLEAR ls_file.
+          ls_file-name     = |{ lv_base }.xlsx|.
+          ls_file-bcs_type = 'BIN'.
+          ls_file-content  = lcl_format=>xlsx( cs_done-result ).
+          APPEND ls_file TO cs_done-files.
+          lcl_log=>add( '  XLSX generado' ).
+        CATCH lcx_error INTO lx_error.
+          cs_done-error = |XLSX: { lx_error->mv_text }|.
+          lcl_log=>add( |  ERROR: { cs_done-error }| ).
+      ENDTRY.
     ENDIF.
 
 *   El PDF sale de un spool: solo se genera ejecutando en fondo
     IF is_params-want_pdf = abap_true AND sy-batch = abap_true.
-      CLEAR ls_file.
-      ls_file-name     = |{ lv_base }.pdf|.
-      ls_file-bcs_type = 'PDF'.
-      ls_file-content  = lcl_format=>pdf(
-                           is_result  = is_done-result
-                           iv_printer = is_params-printer
-                           iv_title   = |{ is_done-variant-tab } { is_done-variant-name }| ).
-      APPEND ls_file TO rt_files.
+      TRY.
+          CLEAR ls_file.
+          ls_file-name     = |{ lv_base }.pdf|.
+          ls_file-bcs_type = 'PDF'.
+          ls_file-content  = lcl_format=>pdf(
+                               is_result  = cs_done-result
+                               iv_printer = is_params-printer
+                               iv_title   = |{ cs_done-variant-tab } { cs_done-variant-name }| ).
+          APPEND ls_file TO cs_done-files.
+        CATCH lcx_error INTO lx_error.
+          IF cs_done-error IS NOT INITIAL.
+            cs_done-error = |{ cs_done-error }; |.
+          ENDIF.
+          cs_done-error = |{ cs_done-error }PDF: { lx_error->mv_text }|.
+          lcl_log=>add( |  ERROR: PDF: { lx_error->mv_text }| ).
+      ENDTRY.
     ENDIF.
   ENDMETHOD.
 
@@ -1641,6 +1714,8 @@ CLASS lcl_app IMPLEMENTATION.
           ls_range  LIKE LINE OF is_params-date_range,
           lv_rows   TYPE string,
           lv_status TYPE string,
+          lv_errors TYPE i,
+          lv_note   TYPE string,
           lv_dates  TYPE string.
 
     READ TABLE is_params-date_range INTO ls_range INDEX 1.
@@ -1652,7 +1727,10 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
     LOOP AT it_done INTO ls_done.
-      IF ls_done-skipped IS NOT INITIAL.
+      IF ls_done-error IS NOT INITIAL.
+        lv_status = |<span style="color:#c00">ERROR: { ls_done-error }</span>|.
+        lv_errors = lv_errors + 1.
+      ELSEIF ls_done-skipped IS NOT INITIAL.
         lv_status = |No se ejecutó: { ls_done-skipped }|.
       ELSE.
         lv_status = |{ ls_done-result-row_count }|.
@@ -1662,8 +1740,14 @@ CLASS lcl_app IMPLEMENTATION.
         |<td>{ ls_done-variant-name }</td><td>{ lv_status }</td></tr>|.
     ENDLOOP.
 
+    IF lv_errors > 0.
+      lv_note = |<p style="color:#c00"><b>Atención: { lv_errors } paso(s) terminaron con error.| &&
+                | Se adjunta lo que se pudo generar.</b></p>|.
+    ENDIF.
+
     rv_html =
       |<html><body style="font-family:Arial,sans-serif;font-size:13px">| &&
+      lv_note &&
       |<p>Se adjuntan los reportes SE16N.</p>| &&
       |<p>Sistema { sy-sysid } / mandante { sy-mandt }<br>| &&
       |Creado el: { lv_dates }<br>| &&
