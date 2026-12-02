@@ -455,12 +455,14 @@ CLASS lcl_report DEFINITION.
       RAISING   lcx_error.
 
 *   XLSX: datos y catálogo del ALV con el motor de "Exportar > Hoja de
-*   cálculo". Vacío si el reporte no devolvió datos.
+*   cálculo". Vacío si el reporte no devolvió datos. EV_NOT_ALV: el
+*   reporte es una lista clásica (sin ALV la GUI no tiene XLSX).
     CLASS-METHODS xlsx
       IMPORTING is_report         TYPE ty_report
                 it_selection      TYPE rsparams_tt
       EXPORTING ev_content        TYPE xstring
                 ev_rows           TYPE i
+                ev_not_alv        TYPE abap_bool
       RAISING   lcx_error.
 
   PRIVATE SECTION.
@@ -643,24 +645,28 @@ CLASS lcl_report IMPLEMENTATION.
           lt_fieldcat TYPE lvc_t_fcat,
           lo_table    TYPE REF TO cl_salv_ex_result_data_table,
           lx_root     TYPE REF TO cx_root,
+          lt_list     TYPE STANDARD TABLE OF abaplist,
           lv_error    TYPE string.
     FIELD-SYMBOLS: <lt_data> TYPE STANDARD TABLE,
                    <ls_fcat> TYPE lvc_s_fcat.
 
-    CLEAR: ev_content, ev_rows.
+    CLEAR: ev_content, ev_rows, ev_not_alv.
 
 *   El ALV no se muestra: deja sus datos y su catálogo para leerlos acá
     cl_salv_bs_runtime_info=>set( display  = abap_false
                                   metadata = abap_true
                                   data     = abap_true ).
+*   La lista va a memoria: si no hubo ALV pero sí lista, es lista clásica
     IF is_report-variant IS INITIAL.
       SUBMIT (is_report-program)
         WITH SELECTION-TABLE it_selection
+        EXPORTING LIST TO MEMORY
         AND RETURN.
     ELSE.
       SUBMIT (is_report-program)
         USING SELECTION-SET is_report-variant
         WITH SELECTION-TABLE it_selection
+        EXPORTING LIST TO MEMORY
         AND RETURN.
     ENDIF.
 
@@ -672,8 +678,18 @@ CLASS lcl_report IMPLEMENTATION.
     ENDTRY.
     cl_salv_bs_runtime_info=>clear_all( ).
 
+    CALL FUNCTION 'LIST_FROM_MEMORY'
+      TABLES
+        listobject = lt_list
+      EXCEPTIONS
+        OTHERS     = 1.
+    CALL FUNCTION 'LIST_FREE_MEMORY'.
+
     IF lr_data IS NOT BOUND.
-      RETURN.                           "sin datos (o el reporte no es ALV)
+      IF lt_list IS NOT INITIAL.
+        ev_not_alv = abap_true.         "lista clásica: no hay XLSX
+      ENDIF.
+      RETURN.                           "si no, sin datos
     ENDIF.
     ASSIGN lr_data->* TO <lt_data>.
     ev_rows = lines( <lt_data> ).
@@ -1358,6 +1374,7 @@ CLASS lcl_app IMPLEMENTATION.
           lv_base      TYPE string,
           lv_rows      TYPE i,
           lv_count     TYPE i,
+          lv_not_alv   TYPE abap_bool,
           lx_error     TYPE REF TO lcx_error.
 
     rs_done-report = is_report.
@@ -1416,9 +1433,13 @@ CLASS lcl_app IMPLEMENTATION.
           lcl_report=>xlsx( EXPORTING is_report    = rs_done-report
                                       it_selection = lt_selection
                             IMPORTING ev_content   = ls_file-content
-                                      ev_rows      = lv_rows ).
+                                      ev_rows      = lv_rows
+                                      ev_not_alv   = lv_not_alv ).
           IF ls_file-content IS NOT INITIAL.
             APPEND ls_file TO rs_done-files.
+          ENDIF.
+          IF lv_not_alv = abap_true.
+            lcl_log=>add( |  XLSX no disponible: { is_report-tcode } no es ALV (lista clásica)| ).
           ENDIF.
         CATCH lcx_error INTO lx_error.
           IF rs_done-error IS NOT INITIAL.
@@ -1427,6 +1448,17 @@ CLASS lcl_app IMPLEMENTATION.
           rs_done-error = |{ rs_done-error }XLSX: { lx_error->mv_text }|.
           lcl_log=>add( |  ERROR: XLSX: { lx_error->mv_text }| ).
       ENDTRY.
+    ENDIF.
+
+*   XLSX pedido sobre una lista clásica: con PDF se avisa en el estado;
+*   si era lo único pedido, es un error del paso (no "sin datos")
+    IF lv_not_alv = abap_true AND rs_done-error IS INITIAL.
+      IF rs_done-files IS INITIAL.
+        rs_done-error = |XLSX no disponible: { is_report-tcode } no es ALV (lista clásica); marcá PDF|.
+      ELSE.
+        rs_done-status = 'PDF generado (sin XLSX: el reporte no es ALV)'.
+        RETURN.
+      ENDIF.
     ENDIF.
 
     IF rs_done-error IS NOT INITIAL.
