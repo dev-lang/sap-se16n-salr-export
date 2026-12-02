@@ -65,6 +65,7 @@ TYPES: BEGIN OF ty_params,
          directory  TYPE string,
          to_mail    TYPE abap_bool,
          mail_split TYPE abap_bool,       "un mail por paso
+         mail_nodata TYPE abap_bool,      "mail aunque no haya datos
          simulate   TYPE abap_bool,       "no graba ni envía: solo el log
          sender     TYPE ad_smtpadr,
          recipients TYPE ty_addresses,
@@ -245,6 +246,10 @@ SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN BEGIN OF LINE.
 PARAMETERS p_split AS CHECKBOX.
 SELECTION-SCREEN COMMENT 3(70) c_lsplit FOR FIELD p_split.
+SELECTION-SCREEN END OF LINE.
+SELECTION-SCREEN BEGIN OF LINE.
+PARAMETERS p_nodat AS CHECKBOX.
+SELECTION-SCREEN COMMENT 3(70) c_lnodat FOR FIELD p_nodat.
 SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN BEGIN OF LINE.
 SELECTION-SCREEN COMMENT 1(30) c_lsend FOR FIELD p_send.
@@ -1313,9 +1318,10 @@ CLASS lcl_screen IMPLEMENTATION.
 
     c_lmail  = 'Enviar los archivos por mail'.
     c_lsplit = 'Un mail por tabla (si no, un solo mail con todos los adjuntos)'.
+    c_lnodat = 'Avisar por mail aunque no haya datos (mail sin adjuntos)'.
     c_lsend  = 'Remitente (vacío = usuario)'.
     c_lrcpt  = 'Destinatarios'.
-    c_hmail  = 'Las tablas sin registros no generan archivos ni mail.'.
+    c_hmail  = 'Las tablas sin registros no generan archivos ni mail (salvo el aviso).'.
 
     c_ltest = 'Simulación: ejecuta todo pero no graba en el servidor ni envía mail'.
     c_htest = 'Para probar sin efectos: el log muestra qué archivos y mails saldrían.'.
@@ -1428,6 +1434,7 @@ CLASS lcl_screen IMPLEMENTATION.
     rs_params-directory  = p_dir.
     rs_params-to_mail    = p_mail.
     rs_params-mail_split = p_split.
+    rs_params-mail_nodata = p_nodat.
     rs_params-simulate   = p_test.
     rs_params-sender     = p_send.
 
@@ -1614,6 +1621,19 @@ CLASS lcl_app IMPLEMENTATION.
 
     IF lt_files IS INITIAL AND rt_errors IS INITIAL.
       lcl_log=>add( 'Ningún paso devolvió registros: no hay nada para entregar' ).
+*     Opcional: un mail igual, para distinguir "sin novedades" de "no corrió"
+      IF is_params-to_mail = abap_true AND is_params-mail_nodata = abap_true.
+        lcl_output=>gv_simulate = is_params-simulate.
+        TRY.
+            send_mail_all( is_params = is_params
+                           it_done   = lt_done
+                           it_files  = lt_files ).
+          CATCH lcx_error INTO lx_error.
+            lcl_log=>add( |ERROR al enviar el mail: { lx_error->mv_text }| ).
+            lv_msg = |Mail: { lx_error->mv_text }|.
+            APPEND lv_msg TO rt_errors.
+        ENDTRY.
+      ENDIF.
       RETURN.
     ENDIF.
 
@@ -1660,6 +1680,9 @@ CLASS lcl_app IMPLEMENTATION.
       lv_subject = |[ERROR] { lv_subject }|.
       EXIT.
     ENDLOOP.
+    IF it_files IS INITIAL AND lv_subject(7) <> '[ERROR]'.
+      lv_subject = |[SIN DATOS] { lv_subject }|.
+    ENDIF.
     lcl_output=>send_mail( iv_subject    = lv_subject
                            iv_body_html  = mail_body( is_params = is_params
                                                       it_done   = it_done )
@@ -1841,6 +1864,12 @@ CLASS lcl_app IMPLEMENTATION.
     IF lv_errors > 0.
       lv_note = |<p style="color:#c00"><b>Atención: { lv_errors } paso(s) terminaron con error.| &&
                 | Se adjunta lo que se pudo generar.</b></p>|.
+    ENDIF.
+    LOOP AT it_done TRANSPORTING NO FIELDS WHERE files IS NOT INITIAL OR error IS NOT INITIAL.
+      EXIT.
+    ENDLOOP.
+    IF sy-subrc <> 0.
+      lv_note = |<p><b>Sin datos en el período: no hay archivos adjuntos.</b></p>|.
     ENDIF.
 
     rv_html =
